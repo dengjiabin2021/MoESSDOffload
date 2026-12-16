@@ -1,0 +1,23 @@
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# 日志与系统临时文件
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# 模型权重目录：仅追踪下载脚本，忽略下载的大模型文件
+model/*
+!model/download_models.sh
+
+# 原始数据集目录：仅追踪下载脚本，忽略下载的原始数据集
+dataset/*
+!dataset/download_datasets.sh
+
+# 实验数据目录：忽略 data 下的全部内容
+data/

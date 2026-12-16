@@ -1,0 +1,27 @@
+{
+  "model": "DeepSeek-V2-Lite-Chat",
+  "selected_from": "tune only",
+  "test_used_for_selection": false,
+  "selection_unit": "one decay setting and one window size per model, shared by all capacities/layers/categories",
+  "objective": "mean over capacities of mean over requests of all-layer hit rate",
+  "capacities": [
+    6,
+    12,
+    18,
+    24,
+    30
+  ],
+  "n_tune_requests": 500,
+  "tie_break": "first candidate in sorted numeric decay-grid order; windows in ascending order",
+  "decay": [
+    2.0,
+    64.0,
+    0.3,
+    0.3
+  ],
+  "decay_policy": "decay_hf2_hs64_lam0.3_beta0.3",
+  "decay_tune_objective": 0.5030809725432609,
+  "window": 20,
+  "window_policy": "window_20",
+  "window_tune_objective": 0.49103315533616526
+}

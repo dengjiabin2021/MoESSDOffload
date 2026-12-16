@@ -1,0 +1,72 @@
+{
+  "DeepSeek-V2-Lite-Chat": {
+    "tune": {
+      "requests": 500,
+      "summary_rows_recomputed": 4725,
+      "capacity_multiple": [
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0
+      ],
+      "all_layer_sums": "passed",
+      "denominators": "passed",
+      "hit_bounds": "passed",
+      "summary_recomputed": "passed",
+      "split_membership": "passed"
+    },
+    "test": {
+      "requests": 500,
+      "summary_rows_recomputed": 4725,
+      "capacity_multiple": [
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0
+      ],
+      "all_layer_sums": "passed",
+      "denominators": "passed",
+      "hit_bounds": "passed",
+      "summary_recomputed": "passed",
+      "split_membership": "passed"
+    },
+    "tune_test_overlap": 0
+  },
+  "Qwen1.5-MoE-A2.7B-Chat": {
+    "tune": {
+      "requests": 500,
+      "summary_rows_recomputed": 4375,
+      "capacity_multiple": [
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0
+      ],
+      "all_layer_sums": "passed",
+      "denominators": "passed",
+      "hit_bounds": "passed",
+      "summary_recomputed": "passed",
+      "split_membership": "passed"
+    },
+    "test": {
+      "requests": 500,
+      "summary_rows_recomputed": 4375,
+      "capacity_multiple": [
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0
+      ],
+      "all_layer_sums": "passed",
+      "denominators": "passed",
+      "hit_bounds": "passed",
+      "summary_recomputed": "passed",
+      "split_membership": "passed"
+    },
+    "tune_test_overlap": 0
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "model": "Qwen1.5-MoE-A2.7B-Chat",
+  "selected_from": "tune only",
+  "test_used_for_selection": false,
+  "selection_unit": "one decay setting and one window size per model, shared by all capacities/layers/categories",
+  "objective": "mean over capacities of mean over requests of all-layer hit rate",
+  "capacities": [
+    4,
+    8,
+    12,
+    16,
+    20
+  ],
+  "n_tune_requests": 500,
+  "tie_break": "first candidate in sorted numeric decay-grid order; windows in ascending order",
+  "decay": [
+    2.0,
+    64.0,
+    3.0,
+    0.1
+  ],
+  "decay_policy": "decay_hf2_hs64_lam3_beta0.1",
+  "decay_tune_objective": 0.3271699929161003,
+  "window": 20,
+  "window_policy": "window_20",
+  "window_tune_objective": 0.31485597491153483
+}
