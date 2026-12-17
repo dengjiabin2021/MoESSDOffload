@@ -315,7 +315,7 @@ def build_longdoc(
     lb_root = dataset_root / "LongBench"
     all_files = find_files(lb_root)
 
-    def sample_group(subsets_cfg: Dict[str, str], lang: str, n_tr: int, n_te: int) -> Tuple[List[Dict], List[Dict]]:
+    def load_group(subsets_cfg: Dict[str, str], lang: str) -> Dict[str, List[Dict]]:
         def format_row(sub: str, row: Dict) -> Dict:
             inst = subsets_cfg[sub]
             ctx = str(row["context"])
@@ -332,7 +332,6 @@ def build_longdoc(
             if not matches:
                 raise SystemExit(f"未在 {lb_root} 下找到 {sub}.jsonl，请检查 LongBench data.zip 是否已解压")
             rows = [r for r in read_records_from_file(matches[0]) if r.get("context")]
-            # 先按 context+input 去重
             dedup, seen = [], set()
             for r in rows:
                 sig = normalize_text(str(r.get("context", ""))[:500] + "|" + str(r.get("input", "")))
@@ -340,7 +339,6 @@ def build_longdoc(
                     seen.add(sig)
                     dedup.append(r)
             random.Random(f"{seed}-longdoc-{sub}").shuffle(dedup)
-            # 直接跳过超长 prompt（不截断），只保留长度可用的样本
             formatted = [format_row(sub, r) for r in dedup]
             kept = [it for it in formatted if prompt_fits(tok, it["prompt"], max_prompt_tokens, lang)]
             print(
@@ -349,26 +347,36 @@ def build_longdoc(
                 flush=True,
             )
             loaded[sub] = kept
+        return loaded
 
-        # 先切出 test 配额，再从剩余不重叠样本中切出 train 配额
+    def sample_from_loaded(loaded: Dict[str, List[Dict]], lang: str, n_tr: int, n_te: int) -> Tuple[List[Dict], List[Dict]]:
         te_quota = allocate_quota(n_te, {s: len(v) for s, v in loaded.items()})
         rem_caps = {s: len(loaded[s]) - te_quota[s] for s in loaded}
         tr_quota = allocate_quota(n_tr, rem_caps)
         if sum(te_quota.values()) < n_te or sum(tr_quota.values()) < n_tr:
             raise SystemExit(f"LongBench ({lang}) 可用样本不足: train={sum(tr_quota.values())}/{n_tr}, test={sum(te_quota.values())}/{n_te}")
-
         te_out, tr_out = [], []
         for sub, items in loaded.items():
-            k_te = te_quota[sub]
-            k_tr = tr_quota[sub]
+            k_te, k_tr = te_quota[sub], tr_quota[sub]
             te_out.extend(items[:k_te])
             tr_out.extend(items[k_te : k_te + k_tr])
         return tr_out, te_out
 
-    en_tr_n, zh_tr_n = train_n - train_n // 2, train_n // 2
-    en_te_n, zh_te_n = test_n - test_n // 2, test_n // 2
-    tr_en, te_en = sample_group(LONGBENCH_EN, "en", en_tr_n, en_te_n)
-    tr_zh, te_zh = sample_group(LONGBENCH_ZH, "zh", zh_tr_n, zh_te_n)
+    en_loaded = load_group(LONGBENCH_EN, "en")
+    zh_loaded = load_group(LONGBENCH_ZH, "zh")
+    en_avail = sum(len(v) for v in en_loaded.values())
+    zh_avail = sum(len(v) for v in zh_loaded.values())
+
+    # 尽量中英各半；若某一语种过滤后不足，自动把缺口补到另一语种
+    te_lang = allocate_quota(test_n, {"en": en_avail, "zh": zh_avail})
+    tr_lang = allocate_quota(train_n, {"en": en_avail - te_lang["en"], "zh": zh_avail - te_lang["zh"]})
+    if sum(te_lang.values()) < test_n or sum(tr_lang.values()) < train_n:
+        raise SystemExit(
+            f"LongBench 总可用样本不足 (EN={en_avail}, ZH={zh_avail})，需要 train={train_n} + test={test_n}"
+        )
+
+    tr_en, te_en = sample_from_loaded(en_loaded, "en", tr_lang["en"], te_lang["en"])
+    tr_zh, te_zh = sample_from_loaded(zh_loaded, "zh", tr_lang["zh"], te_lang["zh"])
     return tr_en + tr_zh, te_en + te_zh
 
 
