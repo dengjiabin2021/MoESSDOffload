@@ -24,3 +24,7 @@ data/*
 !data/prefetch_activations/
 data/prefetch_activations/*
 !data/prefetch_activations/prompts/
+
+# 训练产出的模型权重文件（仅保留 CSV 汇总结果）
+result/**/*.pt
+
