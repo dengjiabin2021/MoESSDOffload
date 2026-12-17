@@ -298,13 +298,31 @@ def run_single_worker(args) -> int:
 
     meta_path = trace_out_dir / f"meta_shard{args.shard_id:02d}.jsonl"
     save_fn = np.savez_compressed if args.compress else np.savez
+    total = len(mine)
+    done = sum((trace_out_dir / f"{item['id']}.npz").is_file() for item in mine)
+    tty = sys.stdout.isatty()
+    started = time.monotonic()
+    run_done = 0
+    label = f"{model_path.name}/greedy" if args.num_shards == 1 else f"{model_path.name}/shard{args.shard_id:02d}"
+
     print(
-        f"[shard {args.shard_id:02d}] {len(mine)} prompts | MoE layers {rec.layers[0]}..{rec.layers[-1]} "
+        f"[shard {args.shard_id:02d}] {total} prompts (已完成 {done}) | MoE layers {rec.layers[0]}..{rec.layers[-1]} "
         f"(L={len(rec.layers)}, E={rec.num_experts}, k={rec.top_k}, D={rec.hidden_size}, prefill_keep={args.prefill_keep})",
         flush=True,
     )
 
-    for n, item in enumerate(mine, start=1):
+    def render_progress(last_info: str = "") -> None:
+        elapsed = time.monotonic() - started
+        eta_sec = (elapsed / run_done) * (total - done) if run_done > 0 else None
+        line = _progress_line(label, done, total, elapsed, eta_sec=eta_sec, extra=last_info)
+        if tty:
+            print("\r" + line + "\033[K", end="", flush=True)
+        else:
+            print(line, flush=True)
+
+    render_progress()
+
+    for item in mine:
         npz_path = trace_out_dir / f"{item['id']}.npz"
         if npz_path.is_file():
             continue
@@ -364,11 +382,13 @@ def run_single_worker(args) -> int:
         }
         with meta_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(meta, ensure_ascii=False) + "\n")
-        print(
-            f"[{n}/{len(mine)}] {item['id']} P={prompt_len} (saved_tail={prefill_tail_len}) "
-            f"T={decode_steps} {elapsed:.1f}s",
-            flush=True,
-        )
+
+        done += 1
+        run_done += 1
+        render_progress(f"last={item['id']} ({elapsed:.1f}s)")
+
+    if tty:
+        print()
     return 0
 
 
@@ -382,10 +402,33 @@ def _detect_gpu_count() -> int:
     return len(lines)
 
 
-def _progress_line(label: str, completed: int, total: int, elapsed: float) -> str:
+def _format_duration(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m > 0:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def _progress_line(
+    label: str,
+    completed: int,
+    total: int,
+    elapsed: float,
+    eta_sec: float | None = None,
+    extra: str = "",
+) -> str:
     frac = completed / total if total else 1.0
     filled = int(30 * frac)
-    return f"{label} [{'#' * filled}{'-' * (30 - filled)}] {completed}/{total} ({frac:.1%}) elapsed={int(elapsed)}s"
+    eta_str = _format_duration(eta_sec) if eta_sec is not None else "--"
+    suffix = f" | {extra}" if extra else ""
+    return (
+        f"{label} [{'#' * filled}{'-' * (30 - filled)}] "
+        f"{completed}/{total} ({frac:.1%}) elapsed={_format_duration(elapsed)} eta={eta_str}{suffix}"
+    )
 
 
 def run_multi_gpu_orchestrator(args) -> int:
@@ -408,6 +451,7 @@ def run_multi_gpu_orchestrator(args) -> int:
     tty = sys.stdout.isatty()
     started = time.monotonic()
     last_print = -float("inf")
+    initial_done = sum((trace_out_dir / f"{rid}.npz").is_file() for rid in ids)
     label = f"{model_path.name}/greedy"
 
     def show(force: bool = False) -> int:
@@ -415,7 +459,10 @@ def run_multi_gpu_orchestrator(args) -> int:
         now = time.monotonic()
         done = sum((trace_out_dir / f"{rid}.npz").is_file() for rid in ids)
         if force or now - last_print >= (2 if tty else 30):
-            line = _progress_line(label, done, len(ids), now - started)
+            elapsed = now - started
+            newly_done = done - initial_done
+            eta_sec = (elapsed / newly_done) * (len(ids) - done) if newly_done > 0 else None
+            line = _progress_line(label, done, len(ids), elapsed, eta_sec=eta_sec)
             print(("\r" + line + "\033[K") if tty else line, end="" if tty else "\n", flush=True)
             last_print = now
         return done

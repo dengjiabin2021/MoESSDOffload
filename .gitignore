@@ -19,5 +19,8 @@ model/*
 dataset/*
 !dataset/download_datasets.sh
 
-# 实验数据目录：忽略 data 下的全部内容
-data/
+# 实验数据目录：忽略 data 下其余全部大文件，仅放行预取实验的 prompts 抽样文件以便跨机器复现
+data/*
+!data/prefetch_activations/
+data/prefetch_activations/*
+!data/prefetch_activations/prompts/
