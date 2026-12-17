@@ -272,7 +272,7 @@ def run_single_worker(args) -> int:
 
     model_path = resolve_model_dir(args.model)
     model_root_out = Path(args.out).resolve() if args.out else (DEFAULT_OUT_ROOT / model_path.name)
-    trace_out_dir = model_root_out / "train_pool"
+    trace_out_dir = model_root_out / args.split
     trace_out_dir.mkdir(parents=True, exist_ok=True)
 
     with open(args.prompts, encoding="utf-8") as f:
@@ -445,7 +445,7 @@ def run_multi_gpu_orchestrator(args) -> int:
 
     model_path = resolve_model_dir(args.model)
     model_root_out = Path(args.out).resolve() if args.out else (DEFAULT_OUT_ROOT / model_path.name)
-    trace_out_dir = model_root_out / "train_pool"
+    trace_out_dir = model_root_out / args.split
     trace_out_dir.mkdir(parents=True, exist_ok=True)
 
     tty = sys.stdout.isatty()
@@ -476,6 +476,7 @@ def run_multi_gpu_orchestrator(args) -> int:
                 cmd = [
                     sys.executable, "-u", str(Path(__file__).resolve()),
                     "--model", str(model_path),
+                    "--split", str(args.split),
                     "--prompts", str(args.prompts),
                     "--out", str(model_root_out),
                     "--num-shards", str(args.num_shards),
@@ -519,7 +520,13 @@ def main():
         required=True,
         help="必填：选择要采集的模型，支持简称 deepseek | qwen 或本地模型目录路径",
     )
-    ap.add_argument("--prompts", default=str(DEFAULT_PROMPTS), help="输入的 train_pool_prompts.jsonl 路径")
+    ap.add_argument(
+        "--split",
+        choices=["train_pool", "test_set"],
+        default="train_pool",
+        help="采集分组：train_pool（默认 1500 条训练池）或 test_set（400 条独立测试集）",
+    )
+    ap.add_argument("--prompts", default="", help="输入的 prompts jsonl 路径（留空则按 --split 自动选择）")
     ap.add_argument("--out", default="", help="输出目录（默认 data/prefetch_activations/<模型名>）")
     ap.add_argument("--prefill-keep", type=int, default=8, help="保留 Prefill 末尾多少个词元的激活向量 (默认 8)")
     ap.add_argument("--max-new-tokens", type=int, default=512)
@@ -534,6 +541,10 @@ def main():
     ap.add_argument("--multi-gpu", action="store_true", help="启用多 GPU 自动并发分片采集")
     ap.add_argument("--gpus", type=int, default=0, help="GPU 数量（0 表示通过 nvidia-smi 自动检测）")
     args = ap.parse_args()
+
+    if not args.prompts:
+        fname = "test_prompts.jsonl" if args.split == "test_set" else "train_pool_prompts.jsonl"
+        args.prompts = str(DEFAULT_OUT_ROOT / "prompts" / fname)
 
     if args.multi_gpu and args.num_shards == 1:
         args.num_shards = 16
