@@ -1,10 +1,10 @@
 """实验三（训练步骤）：基于离线采集的 Router 前激活向量与路由分数，训练轻量级 MLP 预取预测网络。
 
 特点：
-- 极简纯 MLP 结构，同时支持短程 (d=1) 与长程 (如 d=3, 4, 6...)，提前距离 `--distances` 与训练层 `--layers` 均可自由配置；
+- 极简纯单步 MLP 结构（输入当前步 Router 前激活向量 h 与路由分数 z，直接预测未来第 d 步的专家分布）；
+- 提前距离 `--distances` 与训练层 `--layers` 均可自由配置（默认先跑第 1、13、26 层，d=1 和 d=3）；
 - 按请求类别分层切分 train / val（默认 8:2，即 1,200 训练 + 300 验证），同一条请求绝不跨集泄漏；
-- 按层加载并常驻 GPU 显存（单层仅占 ~1.5 GB 显存），在 A800 上单层 30 轮只需十余秒；
-- 终端实时展示彩色进度条、训练/验证 Loss 及验证集 Top-k / Top-2k / Top-3k 预测准确率。
+- 按层加载并常驻 GPU 显存，终端实时展示彩色进度条、训练/验证 Loss 及验证集 Top-k / Top-2k / Top-3k 预测准确率。
 
 用法示例（在项目根目录下执行）：
   # 先跑 3 个代表层 (第 1、13、26 层)，分别训练 d=1 和 d=3：
@@ -53,7 +53,6 @@ C_CYAN = "\033[36m"
 C_GREEN = "\033[32m"
 C_YELLOW = "\033[33m"
 C_BLUE = "\033[34m"
-C_DIM = "\033[2m"
 
 
 def resolve_data_dir(model_arg: str) -> Tuple[str, Path]:
@@ -86,7 +85,7 @@ def stratified_split(
     val_ratio: float,
     seed: int,
 ) -> Tuple[List[Path], List[Path]]:
-    """按请求类别分层划分 train / val，确保各类别在训练集和验证集中比例一致且请求零重叠。"""
+    """按请求类别分层划分 train / val，确保各类别比例一致且同一请求不跨集。"""
     by_cat: Dict[str, List[Path]] = defaultdict(list)
     for p in sorted(npz_paths):
         cat = meta.get(p.stem, {}).get("category", p.stem.split("-")[0])
@@ -116,21 +115,14 @@ def load_layer_sequences(
     paths: Sequence[Path],
     layer_idx: int,
 ) -> Tuple[np.ndarray, np.ndarray, List[Tuple[int, int, int]], np.ndarray]:
-    """一次读取某一个 MoE 层的全部请求序列并拼成紧凑连续数组（便于常驻 GPU 显存）。
-
-    返回：
-    - `all_h`       : float16 [total_saved_tokens, D]
-    - `all_z`       : float16 [total_saved_tokens, E]
-    - `spans`       : list of (offset_in_all, prefill_tail_len, decode_steps)
-    - `all_topk`    : int16   [total_decode_tokens, k]
-    """
+    """一次读取某一个 MoE 层的全部请求序列并拼成紧凑连续数组（常驻 GPU 显存）。"""
     h_chunks, z_chunks, topk_chunks = [], [], []
     spans: List[Tuple[int, int, int]] = []
     offset = 0
     for p in paths:
         with np.load(p) as z:
-            h = z["hidden_states"][layer_idx]   # [P_tail + T, D]
-            rz = z["router_logits"][layer_idx]  # [P_tail + T, E]
+            h = z["hidden_states"][layer_idx]          # [P_tail + T, D]
+            rz = z["router_logits"][layer_idx]         # [P_tail + T, E]
             dec_idx = z["decode_topk_idx"][layer_idx]  # [T, k]
             p_tail = int(z["prefill_tail_len"])
             T = int(dec_idx.shape[0])
@@ -153,22 +145,15 @@ def load_layer_sequences(
 def build_step_indices(
     spans: Sequence[Tuple[int, int, int]],
     distance: int,
-    window: int,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """根据提前距离 d 和历史窗口 w 生成所有合法样本的全局索引（严格因果，无跨请求越界）。
-
-    返回：
-    - `obs_end_idx` : int64 [N]，观测窗口末尾在 all_h / all_z 中的下标（窗口为 [obs-w+1 .. obs]）
-    - `tgt_seq_idx` : int64 [N]，目标步在 all_z 中的下标
-    - `tgt_dec_idx` : int64 [N]，目标步在 all_topk 中的下标
-    """
+    """根据提前距离 d 生成所有合法样本的全局索引（严格因果，无跨请求越界）。"""
     obs_list, tgt_seq_list, tgt_dec_list = [], [], []
     dec_offset = 0
     for seq_offset, p_tail, T in spans:
         for t in range(T):
             rel_tgt = p_tail + t
             rel_obs = rel_tgt - distance
-            if rel_obs - window + 1 >= 0:
+            if rel_obs >= 0:
                 obs_list.append(seq_offset + rel_obs)
                 tgt_seq_list.append(seq_offset + rel_tgt)
                 tgt_dec_list.append(dec_offset + t)
@@ -181,61 +166,21 @@ def build_step_indices(
 
 
 class PrefetchMLP(nn.Module):
-    """极简轻量级 MLP 预取预测器（支持单步 w=1 与多步历史窗口 w>1）。"""
+    """极简两层 MLP 预取预测器：输入当前步 [h, z]，直接输出未来第 d 步的专家打分。"""
 
-    def __init__(
-        self,
-        hidden_size: int,
-        num_experts: int,
-        window: int = 1,
-        bottleneck: int = 64,
-        mlp_dim: int = 256,
-        dropout: float = 0.1,
-    ):
+    def __init__(self, hidden_size: int, num_experts: int, mlp_dim: int = 256, dropout: float = 0.1):
         super().__init__()
-        self.window = window
-        self.num_experts = num_experts
-        if window == 1:
-            in_dim = hidden_size + num_experts
-            self.step_proj = None
-        else:
-            self.step_proj = nn.Sequential(
-                nn.Linear(hidden_size, bottleneck),
-                nn.LayerNorm(bottleneck),
-                nn.SiLU(),
-            )
-            in_dim = window * (bottleneck + num_experts)
-
         self.net = nn.Sequential(
-            nn.Linear(in_dim, mlp_dim),
+            nn.Linear(hidden_size + num_experts, mlp_dim),
             nn.LayerNorm(mlp_dim),
             nn.SiLU(),
             nn.Dropout(dropout),
             nn.Linear(mlp_dim, num_experts),
         )
-        # 残差缩放系数（对最近一步路由分数做轻度残差锚定，加快收敛）
         self.res_scale = nn.Parameter(torch.tensor(0.2))
 
-    def forward(self, h_win: torch.Tensor, z_win: torch.Tensor) -> torch.Tensor:
-        """
-        h_win: [B, w, D]
-        z_win: [B, w, E]
-        返回预测的专家打分 logits: [B, E]
-        """
-        z_last = z_win[:, -1, :]
-        if self.window == 1:
-            feat = torch.cat([h_win[:, 0, :], z_last], dim=-1)
-        else:
-            h_low = self.step_proj(h_win)  # [B, w, bottleneck]
-            feat = torch.cat([h_low, z_win], dim=-1).flatten(start_dim=1)
-        return self.net(feat) + self.res_scale * z_last
-
-
-def gather_window(seq_tensor: torch.Tensor, obs_end: torch.Tensor, window: int) -> torch.Tensor:
-    """从连续显存序列 `[M, C]` 中按 `[B]` 索引批量取出 `[B, w, C]` 历史窗口。"""
-    offsets = torch.arange(-(window - 1), 1, device=obs_end.device)  # [w]
-    idx = obs_end[:, None] + offsets[None, :]                        # [B, w]
-    return seq_tensor[idx].float()
+    def forward(self, h: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        return self.net(torch.cat([h, z], dim=-1)) + self.res_scale * z
 
 
 def compute_loss(
@@ -268,7 +213,6 @@ def evaluate(
     obs_idx: torch.Tensor,
     tgt_seq_idx: torch.Tensor,
     tgt_dec_idx: torch.Tensor,
-    window: int,
     k: int,
     batch_size: int,
     bce_weight: float,
@@ -285,20 +229,18 @@ def evaluate(
         b_tgt_seq = tgt_seq_idx[start:end]
         b_tgt_dec = tgt_dec_idx[start:end]
 
-        h_win = gather_window(val_h, b_obs, window)
-        z_win = gather_window(val_z, b_obs, window)
+        h_in = val_h[b_obs].float()
+        z_in = val_z[b_obs].float()
         tgt_z = val_z[b_tgt_seq].float()
         tgt_k = val_topk[b_tgt_dec].long()
 
-        pred = model(h_win, z_win)
+        pred = model(h_in, z_in)
         loss = compute_loss(pred, tgt_z, tgt_k, bce_weight=bce_weight)
         total_loss += float(loss.item()) * (end - start)
 
-        # 一次性取预测 Top-(3k)，统计 Top-k / Top-2k / Top-3k 对真实 k 个专家的覆盖率
-        pred_top = torch.topk(pred, k=max_b, dim=-1).indices  # [B, 3k]
+        pred_top = torch.topk(pred, k=max_b, dim=-1).indices
         for B_cap in (k, 2 * k, 3 * k):
-            # 比较 [B, B_cap, 1] 与 [B, 1, k]
-            matched = (pred_top[:, :B_cap, None] == tgt_k[:, None, :]).any(dim=1)  # [B, k]
+            matched = (pred_top[:, :B_cap, None] == tgt_k[:, None, :]).any(dim=1)
             hits[B_cap] += int(matched.sum().item())
 
     denom = n * k
@@ -342,7 +284,6 @@ def main():
     ap.add_argument("--model", required=True, help="模型简称 (deepseek | qwen) 或数据目录名")
     ap.add_argument("--layers", nargs="+", default=["1", "13", "26"], help="要训练的 MoE 层号列表，或传 all 跑全部层")
     ap.add_argument("--distances", type=int, nargs="+", default=[1, 3], help="提前预测距离列表 d（默认 1 和 3）")
-    ap.add_argument("--window", type=int, default=0, help="历史输入窗口长度 w（0 表示自动：d=1 用 w=1，d>1 用 w=4）")
     ap.add_argument("--mlp-dim", type=int, default=256, help="MLP 隐藏层宽度")
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--batch-size", type=int, default=4096)
@@ -379,15 +320,14 @@ def main():
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     tty = sys.stdout.isatty()
 
-    # 打印美观的任务概览头
-    print(f"\n{C_BOLD}{C_BLUE}{'=' * 86}{C_RESET}")
+    print(f"\n{C_BOLD}{C_BLUE}{'=' * 84}{C_RESET}")
     print(f"{C_BOLD}  MoE 轻量级预取 MLP 训练  |  模型: {model_name}{C_RESET}")
-    print(f"{C_BLUE}{'=' * 86}{C_RESET}")
+    print(f"{C_BLUE}{'=' * 84}{C_RESET}")
     print(f"  设备: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
     print(f"  数据: 共 {len(npz_paths)} 条请求 -> Train {len(train_paths)} 条 | Val {len(val_paths)} 条 (按类别分层)")
     print(f"  维度: D={D}, E={E}, Top-k={k} | 训练层: {target_layers} | 提前距离 d: {args.distances}")
     print(f"  超参: epochs={args.epochs}, batch={args.batch_size}, lr={args.lr}, mlp_dim={args.mlp_dim}")
-    print(f"{C_BLUE}{'-' * 86}{C_RESET}\n")
+    print(f"{C_BLUE}{'-' * 84}{C_RESET}\n")
 
     summary_rows: List[Dict] = []
 
@@ -407,9 +347,8 @@ def main():
         print(f"完成 ({time.monotonic() - t_load:.1f}s | Train {tr_topk.shape[0]:,} tokens, Val {va_topk.shape[0]:,} tokens)")
 
         for d in args.distances:
-            w = args.window if args.window > 0 else (1 if d == 1 else 4)
-            tr_obs, tr_tseq, tr_tdec = build_step_indices(tr_spans, distance=d, window=w)
-            va_obs, va_tseq, va_tdec = build_step_indices(va_spans, distance=d, window=w)
+            tr_obs, tr_tseq, tr_tdec = build_step_indices(tr_spans, distance=d)
+            va_obs, va_tseq, va_tdec = build_step_indices(va_spans, distance=d)
 
             tr_obs_t = torch.from_numpy(tr_obs).to(device)
             tr_tseq_t = torch.from_numpy(tr_tseq).to(device)
@@ -418,17 +357,12 @@ def main():
             va_tseq_t = torch.from_numpy(va_tseq).to(device)
             va_tdec_t = torch.from_numpy(va_tdec).to(device)
 
-            net = PrefetchMLP(
-                hidden_size=D,
-                num_experts=E,
-                window=w,
-                mlp_dim=args.mlp_dim,
-            ).to(device)
+            net = PrefetchMLP(hidden_size=D, num_experts=E, mlp_dim=args.mlp_dim).to(device)
             n_params = sum(p.numel() for p in net.parameters())
             opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
 
-            print(f"\n{C_BOLD}  [Layer {layer_id:02d} | d={d} | window={w} | 参数量={n_params / 1e3:.1f}K]{C_RESET}")
+            print(f"\n{C_BOLD}  [Layer {layer_id:02d} | 提前距离 d={d} | 参数量={n_params / 1e3:.1f}K]{C_RESET}")
 
             best_val = float("inf")
             best_metrics: Dict[str, float] = {}
@@ -443,13 +377,13 @@ def main():
 
                 for start in range(0, n_train, args.batch_size):
                     idx = perm[start : start + args.batch_size]
-                    h_win = gather_window(tr_h, tr_obs_t[idx], w)
-                    z_win = gather_window(tr_z, tr_obs_t[idx], w)
+                    h_in = tr_h[tr_obs_t[idx]].float()
+                    z_in = tr_z[tr_obs_t[idx]].float()
                     tgt_z = tr_z[tr_tseq_t[idx]].float()
                     tgt_k = tr_topk[tr_tdec_t[idx]].long()
 
                     opt.zero_grad(set_to_none=True)
-                    pred = net(h_win, z_win)
+                    pred = net(h_in, z_in)
                     loss = compute_loss(pred, tgt_z, tgt_k, bce_weight=args.bce_weight)
                     loss.backward()
                     opt.step()
@@ -460,7 +394,7 @@ def main():
                 val_metrics = evaluate(
                     net, va_h, va_z, va_topk,
                     va_obs_t, va_tseq_t, va_tdec_t,
-                    window=w, k=k, batch_size=args.batch_size, bce_weight=args.bce_weight,
+                    k=k, batch_size=args.batch_size, bce_weight=args.bce_weight,
                 )
 
                 is_best = val_metrics["val_loss"] < best_val
@@ -473,7 +407,6 @@ def main():
                             "model_name": model_name,
                             "layer": layer_id,
                             "distance": d,
-                            "window": w,
                             "hidden_size": D,
                             "num_experts": E,
                             "top_k": k,
@@ -492,7 +425,6 @@ def main():
             summary_rows.append({
                 "layer": layer_id,
                 "distance": d,
-                "window": w,
                 "params_k": round(n_params / 1e3, 1),
                 "best_epoch": best_epoch,
                 "val_loss": round(best_metrics["val_loss"], 5),
@@ -501,34 +433,32 @@ def main():
                 f"val_top{3*k}_acc": round(best_metrics["top_3k"], 5),
             })
 
-        # 释放当前层显存再加载下一层
         del tr_h, tr_z, tr_topk, va_h, va_z, va_topk
         if device.type == "cuda":
             torch.cuda.empty_cache()
         print()
 
-    # 打印最终汇总对比表
     csv_path = out_dir / "summary.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         wr = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
         wr.writeheader()
         wr.writerows(summary_rows)
 
-    print(f"{C_BOLD}{C_BLUE}{'=' * 86}{C_RESET}")
+    print(f"{C_BOLD}{C_BLUE}{'=' * 80}{C_RESET}")
     print(f"{C_BOLD}  验证集最终结果汇总 ({model_name}){C_RESET}")
-    print(f"{C_BLUE}{'-' * 86}{C_RESET}")
+    print(f"{C_BLUE}{'-' * 80}{C_RESET}")
     print(
-        f"  {'Layer':>6} | {'距离 d':>6} | {'窗口 w':>6} | {'参数量':>8} | "
+        f"  {'Layer':>6} | {'距离 d':>6} | {'参数量':>8} | "
         f"{'Val Loss':>9} | {f'Top-{k}':>8} | {f'Top-{2*k}':>8} | {f'Top-{3*k}':>8}"
     )
-    print(f"  {'-' * 82}")
+    print(f"  {'-' * 76}")
     for r in summary_rows:
         print(
-            f"  {r['layer']:>6} | {r['distance']:>6} | {r['window']:>6} | {r['params_k']:>6.1f}K | "
+            f"  {r['layer']:>6} | {r['distance']:>6} | {r['params_k']:>6.1f}K | "
             f"{r['val_loss']:>9.4f} | {r[f'val_top{k}_acc']:>7.2%} | "
             f"{r[f'val_top{2*k}_acc']:>7.2%} | {r[f'val_top{3*k}_acc']:>7.2%}"
         )
-    print(f"{C_BLUE}{'=' * 86}{C_RESET}")
+    print(f"{C_BLUE}{'=' * 80}{C_RESET}")
     print(f"  结果表已保存 -> {csv_path}")
     print(f"  模型权重已保存 -> {ckpt_dir}\n")
 
