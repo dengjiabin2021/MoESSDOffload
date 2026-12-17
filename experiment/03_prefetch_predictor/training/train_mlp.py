@@ -11,6 +11,10 @@
   CUDA_VISIBLE_DEVICES=0 python experiment/03_prefetch_predictor/training/train_mlp.py \
     --model deepseek --layers 1 13 26 --distances 1 3
 
+  # 仅评估已训练好的权重（不重训，输出 P@1/P@2/P@3 及未来窗口命中率）：
+  CUDA_VISIBLE_DEVICES=0 python experiment/03_prefetch_predictor/training/train_mlp.py \
+    --model deepseek --layers 1 13 26 --distances 1 3 --eval-only
+
   # 后续跑全部 26 层：
   CUDA_VISIBLE_DEVICES=0 python experiment/03_prefetch_predictor/training/train_mlp.py \
     --model deepseek --layers all --distances 1 3
@@ -145,9 +149,13 @@ def load_layer_sequences(
 def build_step_indices(
     spans: Sequence[Tuple[int, int, int]],
     distance: int,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """根据提前距离 d 生成所有合法样本的全局索引（严格因果，无跨请求越界）。"""
-    obs_list, tgt_seq_list, tgt_dec_list = [], [], []
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """根据提前距离 d 生成所有合法样本的全局索引（严格因果，无跨请求越界）。
+
+    额外返回 `win_valid`（bool 数组）：标记该样本对应的未来窗口 [obs+1 .. obs+d]
+    是否全部落在解码阶段内（即 t >= d - 1），用于统计窗口精确率。
+    """
+    obs_list, tgt_seq_list, tgt_dec_list, win_valid_list = [], [], [], []
     dec_offset = 0
     for seq_offset, p_tail, T in spans:
         for t in range(T):
@@ -157,11 +165,13 @@ def build_step_indices(
                 obs_list.append(seq_offset + rel_obs)
                 tgt_seq_list.append(seq_offset + rel_tgt)
                 tgt_dec_list.append(dec_offset + t)
+                win_valid_list.append(t >= distance - 1)
         dec_offset += T
     return (
         np.array(obs_list, dtype=np.int64),
         np.array(tgt_seq_list, dtype=np.int64),
         np.array(tgt_dec_list, dtype=np.int64),
+        np.array(win_valid_list, dtype=np.bool_),
     )
 
 
@@ -213,21 +223,30 @@ def evaluate(
     obs_idx: torch.Tensor,
     tgt_seq_idx: torch.Tensor,
     tgt_dec_idx: torch.Tensor,
+    win_valid: torch.Tensor,
+    distance: int,
     k: int,
     batch_size: int,
     bce_weight: float,
 ) -> Dict[str, float]:
     model.eval()
     n = obs_idx.shape[0]
+    E = val_z.shape[-1]
     total_loss = 0.0
-    hits = {k: 0, 2 * k: 0, 3 * k: 0}
-    max_b = 3 * k
+    prec_ks = (1, 2, 3, k)
+    recall_ks = (k, 2 * k, 3 * k)
+    prec_hits = {b: 0 for b in prec_ks}
+    recall_hits = {b: 0 for b in recall_ks}
+    win_hits = {b: 0 for b in (1, 3, k)}
+    win_n = 0
+    max_b = max(max(prec_ks), max(recall_ks))
 
     for start in range(0, n, batch_size):
         end = min(start + batch_size, n)
         b_obs = obs_idx[start:end]
         b_tgt_seq = tgt_seq_idx[start:end]
         b_tgt_dec = tgt_dec_idx[start:end]
+        b_win_valid = win_valid[start:end]
 
         h_in = val_h[b_obs].float()
         z_in = val_z[b_obs].float()
@@ -238,18 +257,45 @@ def evaluate(
         loss = compute_loss(pred, tgt_z, tgt_k, bce_weight=bce_weight)
         total_loss += float(loss.item()) * (end - start)
 
-        pred_top = torch.topk(pred, k=max_b, dim=-1).indices
-        for B_cap in (k, 2 * k, 3 * k):
-            matched = (pred_top[:, :B_cap, None] == tgt_k[:, None, :]).any(dim=1)
-            hits[B_cap] += int(matched.sum().item())
+        pred_top = torch.topk(pred, k=max_b, dim=-1).indices  # [B, max_b]
 
-    denom = n * k
-    return {
+        # 精确目标步 (t+d) 的 Precision@1/2/3/k：预测前 b 个里有几个真正被激活
+        tgt_mask = torch.zeros((end - start, E), dtype=torch.bool, device=pred.device)
+        tgt_mask.scatter_(1, tgt_k, True)
+        pred_hit_flags = tgt_mask.gather(1, pred_top)  # [B, max_b]
+        for b in prec_ks:
+            prec_hits[b] += int(pred_hit_flags[:, :b].sum().item())
+
+        # 精确目标步 (t+d) 的 Recall@k/2k/3k：真实 k 个专家里有几个落在预测前 b 名中
+        for b in recall_ks:
+            recall_hits[b] += int(pred_hit_flags[:, :b].sum().item())
+
+        # 未来窗口 [t+1 .. t+d] 精确率：预测前 b 个专家是否在未来 d 步内至少被激活过一次
+        if b_win_valid.any():
+            v_dec = b_tgt_dec[b_win_valid]
+            v_pred = pred_top[b_win_valid]
+            win_mask = torch.zeros((v_dec.shape[0], E), dtype=torch.bool, device=pred.device)
+            for step in range(distance):
+                win_mask.scatter_(1, val_topk[v_dec - step].long(), True)
+            v_hit_flags = win_mask.gather(1, v_pred)
+            for b in (1, 3, k):
+                win_hits[b] += int(v_hit_flags[:, :b].sum().item())
+            win_n += int(v_dec.shape[0])
+
+    denom_k = n * k
+    out = {
         "val_loss": total_loss / n,
-        "top_1k": hits[k] / denom,
-        "top_2k": hits[2 * k] / denom,
-        "top_3k": hits[3 * k] / denom,
+        "p1": prec_hits[1] / (n * 1),
+        "p2": prec_hits[2] / (n * 2),
+        "p3": prec_hits[3] / (n * 3),
+        "top_1k": recall_hits[k] / denom_k,
+        "top_2k": recall_hits[2 * k] / denom_k,
+        "top_3k": recall_hits[3 * k] / denom_k,
+        "win_p1": win_hits[1] / max(win_n * 1, 1),
+        "win_p3": win_hits[3] / max(win_n * 3, 1),
+        "win_pk": win_hits[k] / max(win_n * k, 1),
     }
+    return out
 
 
 def render_epoch_bar(
@@ -291,6 +337,7 @@ def main():
     ap.add_argument("--bce-weight", type=float, default=1.0)
     ap.add_argument("--val-ratio", type=float, default=0.2, help="验证集比例（默认 0.2 -> 1200 train / 300 val）")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--eval-only", action="store_true", help="仅加载已保存权重做验证集诊断，不重新训练")
     ap.add_argument("--out", default="", help="输出目录（默认 result/prefetch_predictor/<模型名>）")
     args = ap.parse_args()
 
@@ -320,14 +367,16 @@ def main():
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     tty = sys.stdout.isatty()
 
-    print(f"\n{C_BOLD}{C_BLUE}{'=' * 84}{C_RESET}")
-    print(f"{C_BOLD}  MoE 轻量级预取 MLP 训练  |  模型: {model_name}{C_RESET}")
-    print(f"{C_BLUE}{'=' * 84}{C_RESET}")
+    mode_label = "仅评估诊断 (--eval-only)" if args.eval_only else "训练 + 验证"
+    print(f"\n{C_BOLD}{C_BLUE}{'=' * 96}{C_RESET}")
+    print(f"{C_BOLD}  MoE 轻量级预取 MLP [{mode_label}]  |  模型: {model_name}{C_RESET}")
+    print(f"{C_BLUE}{'=' * 96}{C_RESET}")
     print(f"  设备: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
     print(f"  数据: 共 {len(npz_paths)} 条请求 -> Train {len(train_paths)} 条 | Val {len(val_paths)} 条 (按类别分层)")
-    print(f"  维度: D={D}, E={E}, Top-k={k} | 训练层: {target_layers} | 提前距离 d: {args.distances}")
-    print(f"  超参: epochs={args.epochs}, batch={args.batch_size}, lr={args.lr}, mlp_dim={args.mlp_dim}")
-    print(f"{C_BLUE}{'-' * 84}{C_RESET}\n")
+    print(f"  维度: D={D}, E={E}, Top-k={k} | 层: {target_layers} | 提前距离 d: {args.distances}")
+    if not args.eval_only:
+        print(f"  超参: epochs={args.epochs}, batch={args.batch_size}, lr={args.lr}, mlp_dim={args.mlp_dim}")
+    print(f"{C_BLUE}{'-' * 96}{C_RESET}\n")
 
     summary_rows: List[Dict] = []
 
@@ -335,92 +384,123 @@ def main():
         layer_pos = all_layers.index(layer_id)
         t_load = time.monotonic()
         print(f"{C_BOLD}▶ 正在加载 Layer {layer_id:02d} 激活数据到显存...{C_RESET}", end=" ", flush=True)
-        tr_h_np, tr_z_np, tr_spans, tr_topk_np = load_layer_sequences(train_paths, layer_pos)
         va_h_np, va_z_np, va_spans, va_topk_np = load_layer_sequences(val_paths, layer_pos)
-
-        tr_h = torch.from_numpy(tr_h_np).to(device)
-        tr_z = torch.from_numpy(tr_z_np).to(device)
-        tr_topk = torch.from_numpy(tr_topk_np).to(device)
         va_h = torch.from_numpy(va_h_np).to(device)
         va_z = torch.from_numpy(va_z_np).to(device)
         va_topk = torch.from_numpy(va_topk_np).to(device)
-        print(f"完成 ({time.monotonic() - t_load:.1f}s | Train {tr_topk.shape[0]:,} tokens, Val {va_topk.shape[0]:,} tokens)")
+
+        if not args.eval_only:
+            tr_h_np, tr_z_np, tr_spans, tr_topk_np = load_layer_sequences(train_paths, layer_pos)
+            tr_h = torch.from_numpy(tr_h_np).to(device)
+            tr_z = torch.from_numpy(tr_z_np).to(device)
+            tr_topk = torch.from_numpy(tr_topk_np).to(device)
+            print(f"完成 ({time.monotonic() - t_load:.1f}s | Train {tr_topk.shape[0]:,} tokens, Val {va_topk.shape[0]:,} tokens)")
+        else:
+            print(f"完成 ({time.monotonic() - t_load:.1f}s | Val {va_topk.shape[0]:,} tokens)")
 
         for d in args.distances:
-            tr_obs, tr_tseq, tr_tdec = build_step_indices(tr_spans, distance=d)
-            va_obs, va_tseq, va_tdec = build_step_indices(va_spans, distance=d)
-
-            tr_obs_t = torch.from_numpy(tr_obs).to(device)
-            tr_tseq_t = torch.from_numpy(tr_tseq).to(device)
-            tr_tdec_t = torch.from_numpy(tr_tdec).to(device)
+            va_obs, va_tseq, va_tdec, va_wval = build_step_indices(va_spans, distance=d)
             va_obs_t = torch.from_numpy(va_obs).to(device)
             va_tseq_t = torch.from_numpy(va_tseq).to(device)
             va_tdec_t = torch.from_numpy(va_tdec).to(device)
+            va_wval_t = torch.from_numpy(va_wval).to(device)
 
-            net = PrefetchMLP(hidden_size=D, num_experts=E, mlp_dim=args.mlp_dim).to(device)
-            n_params = sum(p.numel() for p in net.parameters())
-            opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
-            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
+            ckpt_path = ckpt_dir / f"mlp_L{layer_id:02d}_d{d}.pt"
 
-            print(f"\n{C_BOLD}  [Layer {layer_id:02d} | 提前距离 d={d} | 参数量={n_params / 1e3:.1f}K]{C_RESET}")
-
-            best_val = float("inf")
-            best_metrics: Dict[str, float] = {}
-            best_epoch = 0
-            n_train = tr_obs_t.shape[0]
-            t_run = time.monotonic()
-
-            for epoch in range(1, args.epochs + 1):
-                net.train()
-                perm = torch.randperm(n_train, device=device)
-                epoch_loss = 0.0
-
-                for start in range(0, n_train, args.batch_size):
-                    idx = perm[start : start + args.batch_size]
-                    h_in = tr_h[tr_obs_t[idx]].float()
-                    z_in = tr_z[tr_obs_t[idx]].float()
-                    tgt_z = tr_z[tr_tseq_t[idx]].float()
-                    tgt_k = tr_topk[tr_tdec_t[idx]].long()
-
-                    opt.zero_grad(set_to_none=True)
-                    pred = net(h_in, z_in)
-                    loss = compute_loss(pred, tgt_z, tgt_k, bce_weight=args.bce_weight)
-                    loss.backward()
-                    opt.step()
-                    epoch_loss += float(loss.item()) * idx.shape[0]
-
-                sched.step()
-                train_loss = epoch_loss / n_train
-                val_metrics = evaluate(
+            if args.eval_only:
+                if not ckpt_path.is_file():
+                    raise SystemExit(f"未找到已保存权重: {ckpt_path}")
+                ckpt = torch.load(ckpt_path, map_location=device)
+                net = PrefetchMLP(
+                    hidden_size=int(ckpt["hidden_size"]),
+                    num_experts=int(ckpt["num_experts"]),
+                    mlp_dim=int(ckpt["mlp_dim"]),
+                ).to(device)
+                net.load_state_dict(ckpt["state_dict"])
+                n_params = sum(p.numel() for p in net.parameters())
+                best_metrics = evaluate(
                     net, va_h, va_z, va_topk,
-                    va_obs_t, va_tseq_t, va_tdec_t,
-                    k=k, batch_size=args.batch_size, bce_weight=args.bce_weight,
+                    va_obs_t, va_tseq_t, va_tdec_t, va_wval_t,
+                    distance=d, k=k, batch_size=args.batch_size, bce_weight=args.bce_weight,
                 )
+                best_epoch = -1
+                print(
+                    f"  [Layer {layer_id:02d} | d={d}] "
+                    f"P@1={C_GREEN}{best_metrics['p1']:5.2%}{C_RESET} | "
+                    f"P@2={best_metrics['p2']:5.2%} | P@3={C_GREEN}{best_metrics['p3']:5.2%}{C_RESET} | "
+                    f"Top{k}={best_metrics['top_1k']:5.2%} | Top{2*k}={best_metrics['top_2k']:5.2%} | "
+                    f"Win[1..{d}] P@1={best_metrics['win_p1']:5.2%} P@3={best_metrics['win_p3']:5.2%}"
+                )
+            else:
+                tr_obs, tr_tseq, tr_tdec, _ = build_step_indices(tr_spans, distance=d)
+                tr_obs_t = torch.from_numpy(tr_obs).to(device)
+                tr_tseq_t = torch.from_numpy(tr_tseq).to(device)
+                tr_tdec_t = torch.from_numpy(tr_tdec).to(device)
 
-                is_best = val_metrics["val_loss"] < best_val
-                if is_best:
-                    best_val = val_metrics["val_loss"]
-                    best_metrics = dict(val_metrics)
-                    best_epoch = epoch
-                    torch.save(
-                        {
-                            "model_name": model_name,
-                            "layer": layer_id,
-                            "distance": d,
-                            "hidden_size": D,
-                            "num_experts": E,
-                            "top_k": k,
-                            "mlp_dim": args.mlp_dim,
-                            "state_dict": net.state_dict(),
-                            "val_metrics": best_metrics,
-                        },
-                        ckpt_dir / f"mlp_L{layer_id:02d}_d{d}.pt",
+                net = PrefetchMLP(hidden_size=D, num_experts=E, mlp_dim=args.mlp_dim).to(device)
+                n_params = sum(p.numel() for p in net.parameters())
+                opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
+                sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
+
+                print(f"\n{C_BOLD}  [Layer {layer_id:02d} | 提前距离 d={d} | 参数量={n_params / 1e3:.1f}K]{C_RESET}")
+
+                best_val = float("inf")
+                best_metrics: Dict[str, float] = {}
+                best_epoch = 0
+                n_train = tr_obs_t.shape[0]
+                t_run = time.monotonic()
+
+                for epoch in range(1, args.epochs + 1):
+                    net.train()
+                    perm = torch.randperm(n_train, device=device)
+                    epoch_loss = 0.0
+
+                    for start in range(0, n_train, args.batch_size):
+                        idx = perm[start : start + args.batch_size]
+                        h_in = tr_h[tr_obs_t[idx]].float()
+                        z_in = tr_z[tr_obs_t[idx]].float()
+                        tgt_z = tr_z[tr_tseq_t[idx]].float()
+                        tgt_k = tr_topk[tr_tdec_t[idx]].long()
+
+                        opt.zero_grad(set_to_none=True)
+                        pred = net(h_in, z_in)
+                        loss = compute_loss(pred, tgt_z, tgt_k, bce_weight=args.bce_weight)
+                        loss.backward()
+                        opt.step()
+                        epoch_loss += float(loss.item()) * idx.shape[0]
+
+                    sched.step()
+                    train_loss = epoch_loss / n_train
+                    val_metrics = evaluate(
+                        net, va_h, va_z, va_topk,
+                        va_obs_t, va_tseq_t, va_tdec_t, va_wval_t,
+                        distance=d, k=k, batch_size=args.batch_size, bce_weight=args.bce_weight,
                     )
 
-                render_epoch_bar(
-                    epoch, args.epochs, train_loss, val_metrics,
-                    k=k, elapsed=time.monotonic() - t_run, is_best=is_best, tty=tty,
-                )
+                    is_best = val_metrics["val_loss"] < best_val
+                    if is_best:
+                        best_val = val_metrics["val_loss"]
+                        best_metrics = dict(val_metrics)
+                        best_epoch = epoch
+                        torch.save(
+                            {
+                                "model_name": model_name,
+                                "layer": layer_id,
+                                "distance": d,
+                                "hidden_size": D,
+                                "num_experts": E,
+                                "top_k": k,
+                                "mlp_dim": args.mlp_dim,
+                                "state_dict": net.state_dict(),
+                                "val_metrics": best_metrics,
+                            },
+                            ckpt_path,
+                        )
+
+                    render_epoch_bar(
+                        epoch, args.epochs, train_loss, val_metrics,
+                        k=k, elapsed=time.monotonic() - t_run, is_best=is_best, tty=tty,
+                    )
 
             summary_rows.append({
                 "layer": layer_id,
@@ -428,39 +508,51 @@ def main():
                 "params_k": round(n_params / 1e3, 1),
                 "best_epoch": best_epoch,
                 "val_loss": round(best_metrics["val_loss"], 5),
+                "val_p1": round(best_metrics["p1"], 5),
+                "val_p2": round(best_metrics["p2"], 5),
+                "val_p3": round(best_metrics["p3"], 5),
                 f"val_top{k}_acc": round(best_metrics["top_1k"], 5),
                 f"val_top{2*k}_acc": round(best_metrics["top_2k"], 5),
                 f"val_top{3*k}_acc": round(best_metrics["top_3k"], 5),
+                "win_p1": round(best_metrics["win_p1"], 5),
+                "win_p3": round(best_metrics["win_p3"], 5),
+                f"win_p{k}": round(best_metrics["win_pk"], 5),
             })
 
-        del tr_h, tr_z, tr_topk, va_h, va_z, va_topk
+        if not args.eval_only:
+            del tr_h, tr_z, tr_topk
+        del va_h, va_z, va_topk
         if device.type == "cuda":
             torch.cuda.empty_cache()
         print()
 
-    csv_path = out_dir / "summary.csv"
+    csv_path = out_dir / ("eval_diagnosis.csv" if args.eval_only else "summary.csv")
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         wr = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
         wr.writeheader()
         wr.writerows(summary_rows)
 
-    print(f"{C_BOLD}{C_BLUE}{'=' * 80}{C_RESET}")
+    print(f"{C_BOLD}{C_BLUE}{'=' * 110}{C_RESET}")
     print(f"{C_BOLD}  验证集最终结果汇总 ({model_name}){C_RESET}")
-    print(f"{C_BLUE}{'-' * 80}{C_RESET}")
+    print(f"{C_BLUE}{'-' * 110}{C_RESET}")
     print(
-        f"  {'Layer':>6} | {'距离 d':>6} | {'参数量':>8} | "
-        f"{'Val Loss':>9} | {f'Top-{k}':>8} | {f'Top-{2*k}':>8} | {f'Top-{3*k}':>8}"
+        f"  {'Layer':>5} | {'d':>2} | {'ValLoss':>7} | "
+        f"{'P@1':>7} | {'P@2':>7} | {'P@3':>7} | {f'Top-{k}':>7} | {f'Top-{2*k}':>7} | "
+        f"{'WinP@1':>7} | {'WinP@3':>7} | {f'WinP@{k}':>7}"
     )
-    print(f"  {'-' * 76}")
+    print(f"  {'-' * 106}")
     for r in summary_rows:
         print(
-            f"  {r['layer']:>6} | {r['distance']:>6} | {r['params_k']:>6.1f}K | "
-            f"{r['val_loss']:>9.4f} | {r[f'val_top{k}_acc']:>7.2%} | "
-            f"{r[f'val_top{2*k}_acc']:>7.2%} | {r[f'val_top{3*k}_acc']:>7.2%}"
+            f"  {r['layer']:>5} | {r['distance']:>2} | {r['val_loss']:>7.4f} | "
+            f"{r['val_p1']:>6.2%} | {r['val_p2']:>6.2%} | {r['val_p3']:>6.2%} | "
+            f"{r[f'val_top{k}_acc']:>6.2%} | {r[f'val_top{2*k}_acc']:>6.2%} | "
+            f"{r['win_p1']:>6.2%} | {r['win_p3']:>6.2%} | {r[f'win_p{k}']:>6.2%}"
         )
-    print(f"{C_BLUE}{'=' * 80}{C_RESET}")
+    print(f"{C_BLUE}{'=' * 110}{C_RESET}")
     print(f"  结果表已保存 -> {csv_path}")
-    print(f"  模型权重已保存 -> {ckpt_dir}\n")
+    if not args.eval_only:
+        print(f"  模型权重已保存 -> {ckpt_dir}")
+    print()
 
 
 if __name__ == "__main__":
