@@ -4,8 +4,9 @@
 1. 纯净两层 MLP 结构（固定参数量 ~557.9K）：输入 `[h_t, z_t]`，不含残差热启动与历史 one-hot，
    便于做严格的单一变量对照实验；
 2. 支持 `--src-mode` 切换输入源层：
-   - `same`（默认）：同层预测（`L01->L01, L13->L13, L26->L26`）；
-   - `prev`：上一层预测下一层（`L12->L13, L25->L26`，第 1 个 MoE 层自动回绕使用最后一层 `L26->L01`）；
+   - `hybrid`（推荐）：第 1 个 MoE 层用最后一层回环预测（`L26->L01`），其余各层全部同层预测（`L->L`）；
+   - `same`（默认）：全部同层预测（`L01->L01, L13->L13, L26->L26`）；
+   - `prev`：上一层预测下一层（`L12->L13, L25->L26`，首层自动回绕使用最后一层 `L26->L01`）；
 3. 支持 `--tasks` 配置短程与长程窗口任务：
    - `1`：精确下一步 `t+1`（KL + Top-k BCE，服务 RAM -> VRAM）；
    - `2-4`：未来窗口 `[t+2, t+4]`（与 `t+1` 零重叠，窗口多标签 BCE，服务 SSD -> RAM）。
@@ -339,9 +340,9 @@ def main():
     ap.add_argument("--layers", nargs="+", default=["1", "13", "26"], help="目标 MoE 层号列表，或传 all 跑全部层")
     ap.add_argument(
         "--src-mode",
-        choices=["same", "prev"],
-        default="same",
-        help="输入源层模式：same=同层预测，prev=上一层预测下一层（首层自动用最后一层）",
+        choices=["same", "prev", "hybrid"],
+        default="hybrid",
+        help="输入源层模式：hybrid=首层用末层+其余同层（推荐），same=全同层，prev=上一层预测下一层",
     )
     ap.add_argument("--tasks", nargs="+", default=["1", "2-4"], help="预测任务跨度列表（如 1 表示 t+1，2-4 表示 [t+2,t+4]）")
     ap.add_argument("--mlp-dim", type=int, default=256, help="MLP 隐藏层宽度")
@@ -385,7 +386,11 @@ def main():
     tty = sys.stdout.isatty()
 
     mode_label = "仅评估 (--eval-only)" if args.eval_only else "训练 + 验证"
-    src_desc = "同层 (L -> L)" if args.src_mode == "same" else "上一层预测下一层 (L-1 -> L，首层用末层)"
+    src_desc = {
+        "hybrid": f"混合最优 (首层 L{all_layers[-1]:02d}->L{all_layers[0]:02d}，其余全同层 L->L)",
+        "same": "同层 (L -> L)",
+        "prev": "上一层预测下一层 (L-1 -> L，首层用末层)",
+    }[args.src_mode]
 
     print(f"\n{C_BOLD}{C_BLUE}{'=' * 104}{C_RESET}")
     print(f"{C_BOLD}  MoE 长短程预取 MLP [{mode_label}]  |  模型: {model_name}{C_RESET}")
@@ -402,6 +407,8 @@ def main():
         tgt_pos = all_layers.index(tgt_layer_id)
         if args.src_mode == "same":
             src_pos = tgt_pos
+        elif args.src_mode == "hybrid":
+            src_pos = (len(all_layers) - 1) if tgt_pos == 0 else tgt_pos
         else:
             # 上一个 MoE 层；如果是第 1 个 MoE 层 (pos=0)，自动回绕到最后一个 MoE 层 (pos=-1)
             src_pos = (tgt_pos - 1) % len(all_layers)
@@ -599,6 +606,25 @@ def main():
             f"{r['P@1']:>6.2%} | {r['P@2']:>6.2%} | {r['P@3']:>6.2%} | {r[f'P@{k}']:>6.2%} | "
             f"{r[f'R@{k}']:>6.2%} | {r[f'R@{2*k}']:>6.2%}"
         )
+    if len(target_layers) > 1:
+        print(f"  {'-' * 112}")
+        seen_tasks = []
+        for r in summary_rows:
+            if r["task"] not in seen_tasks:
+                seen_tasks.append(r["task"])
+        for tname in seen_tasks:
+            grp = [r for r in summary_rows if r["task"] == tname]
+            print(
+                f"  {'AVG':>8} | {tname:>10} | "
+                f"{sum(r['avg_active'] for r in grp)/len(grp):>6.1f} | {'-':>6} | "
+                f"{sum(r['val_loss'] for r in grp)/len(grp):>7.4f} | "
+                f"{sum(r['P@1'] for r in grp)/len(grp):>6.2%} | "
+                f"{sum(r['P@2'] for r in grp)/len(grp):>6.2%} | "
+                f"{sum(r['P@3'] for r in grp)/len(grp):>6.2%} | "
+                f"{sum(r[f'P@{k}'] for r in grp)/len(grp):>6.2%} | "
+                f"{sum(r[f'R@{k}'] for r in grp)/len(grp):>6.2%} | "
+                f"{sum(r[f'R@{2*k}'] for r in grp)/len(grp):>6.2%}"
+            )
     print(f"{C_BLUE}{'=' * 116}{C_RESET}")
     print(f"  结果表已保存 -> {csv_path}")
     if not args.eval_only:
