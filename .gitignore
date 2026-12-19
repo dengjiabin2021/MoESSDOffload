@@ -27,4 +27,5 @@ data/prefetch_activations/*
 
 # 训练产出的模型权重文件（仅保留 CSV 汇总结果）
 result/**/*.pt
+result/**/*.csv
 
